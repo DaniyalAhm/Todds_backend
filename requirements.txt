@@ -1,0 +1,4 @@
+Flask
+python-dotenv # To handle environment variables (e.g., API keys)
+requests
+beautifulsoup4
