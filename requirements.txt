@@ -1,5 +1,7 @@
 Flask
-python-dotenv # To handle environment variables (e.g., API keys)
+flask-cors
 requests
 beautifulsoup4
-flask-cors
+sqlalchemy
+psycopg2-binary
+werkzeug

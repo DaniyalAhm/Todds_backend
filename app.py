@@ -2,20 +2,89 @@ from flask import Flask
 from flask_cors import CORS
 import os
 import requests
+from flask import Flask, request, jsonify
 import json
 from format import *
+from db import * 
+
+from sqlalchemy import create_engine
+
+from services.articles_service import *
+from services.users_service import *
 app = Flask(__name__)
 # Initialize CORS for the entire app
 # This allows requests from ANY origin (* means all origins)
 CORS(app, resources={r"/api/*": {"origins": "*"}})
 
+init_db()
 
 #TODO HIde these for security purposes
 FRESHRSS_BASE_URL = "http://172.26.0.1:8080/api/greader.php"
 
+DATABASE_URL = os.getenv("DATABASE_URL")
 
+engine = create_engine(DATABASE_URL)
 FRESHRSS_USER = "himynameistodd"
 FRESHRSS_PASSWORD ="#3H5Ddy473"
+
+
+@app.route("/api/login", methods=["POST"])
+def login():
+    data = request.get_json()
+
+    username = data.get("username")
+    password = data.get("password")
+
+    if not username or not password:
+        return jsonify({"error": "Username and password are required"}), 400
+
+    user = users.get(username)
+
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+
+    if not check_password_hash(user["password"], password):
+        return jsonify({"error": "Incorrect password"}), 401
+
+
+    return jsonify({
+        "message": "Signed in successfully",
+        "user": {
+            "id": user["id"],
+            "username": user["username"],
+            "name": user["name"],
+            "email": user["email"],
+            "preferences": user["preferences"],
+        }
+    }), 200
+
+@app.route("/api/users", methods=["POST"])
+def create_user_route():
+    user = request.get_json()
+
+    print("Incoming user:", user)
+    if not user:
+        return jsonify({"error": "Missing JSON body"}), 400
+
+    required_fields = ["username", "password", "email"]
+
+    for field in required_fields:
+        if not user.get(field):
+            return jsonify({"error": f"Missing required field: {field}"}), 400
+
+    try:
+        new_user = create_user(user)
+
+        return jsonify({
+            "message": "User created successfully",
+            "user": new_user
+        }), 201
+
+    except Exception as e:
+        return jsonify({
+            "error": "Could not create user",
+            "details": str(e)
+        }), 400
 
 
 def get_freshrss_token():
