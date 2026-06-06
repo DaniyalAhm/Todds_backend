@@ -5,3 +5,4 @@ beautifulsoup4
 sqlalchemy
 psycopg2-binary
 werkzeug
+trafilatura

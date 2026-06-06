@@ -11,18 +11,6 @@ engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(bind=engine)
 
 
-import os
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
-
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://todd:toddpass@localhost:5432/todds_times"
-)
-
-engine = create_engine(DATABASE_URL)
-SessionLocal = sessionmaker(bind=engine)
-
 def init_db():
     with engine.begin() as conn:
         conn.execute(text("""
@@ -47,7 +35,8 @@ def init_db():
                 published BIGINT,
                 thumbnail TEXT,
                 summary TEXT,
-                content TEXT,
+                content JSONB DEFAULT '{}'::jsonb,
+                content_status TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """))

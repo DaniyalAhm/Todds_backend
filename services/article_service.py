@@ -1,6 +1,29 @@
 from sqlalchemy import text
 from db import engine
+from flask import jsonify
+import json
+def get_articles_from_db():
+    with engine.begin() as conn:
+        result = conn.execute(
+            text("""
+                SELECT
+                    id,
+                    title,
+                    url,
+                    source,
+                    published,
+                    thumbnail,
+                    content,
+                    summary,
+                    content_status
+                FROM articles
+                ORDER BY published DESC NULLS LAST, created_at DESC
+            """)
+        )
 
+        articles = [dict(row._mapping) for row in result]
+
+    return (articles)
 
 def save_article(article):
     with engine.begin() as conn:
@@ -13,7 +36,8 @@ def save_article(article):
                 published,
                 thumbnail,
                 summary,
-                content
+                content,
+                content_status
             )
             VALUES (
                 :id,
@@ -23,7 +47,8 @@ def save_article(article):
                 :published,
                 :thumbnail,
                 :summary,
-                :content
+                CAST(:content AS jsonb),
+                :content_status
             )
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
@@ -32,7 +57,9 @@ def save_article(article):
                 published = EXCLUDED.published,
                 thumbnail = EXCLUDED.thumbnail,
                 summary = EXCLUDED.summary,
-                content = EXCLUDED.content;
+                content = EXCLUDED.content,
+
+                content_status = EXCLUDED.content_status;
         """), {
             "id": article.get("id"),
             "title": article.get("title"),
@@ -41,11 +68,13 @@ def save_article(article):
             "published": article.get("published"),
             "thumbnail": article.get("thumbnail"),
             "summary": article.get("summary"),
-            "content": article.get("content"),
+            "content": json.dumps(article.get('content'))
+,
+            "content_status": article.get("content_status"),
         })
 
 
-def get_articles(limit=100):
+def get_articles(limit=1000):
     with engine.begin() as conn:
         result = conn.execute(text("""
             SELECT

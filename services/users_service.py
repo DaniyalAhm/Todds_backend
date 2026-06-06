@@ -38,8 +38,6 @@ def create_user(user):
     password = user.get("password")
 
 
-    if not username or not password or not email:
-        raise ValueError("username, password, and email are required")
 
     name = user.get("name")
     email = user.get("email")
@@ -47,6 +45,8 @@ def create_user(user):
 
     password_hash = generate_password_hash(password)
 
+    if not username or not password or not email:
+        raise ValueError("username, password, and email are required")
     with engine.begin() as conn:
         result = conn.execute(text("""
             INSERT INTO users (
