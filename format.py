@@ -6,10 +6,15 @@ from format import *
 import trafilatura
 import json
 import re
+import hashlib
+
 app = Flask(__name__)
 
 FRESHRSS_API_URL = "http://freshrss/api/greader.php/reader/api/0/stream/contents/reading-list"
 AUTH_TOKEN = "YOUR_TOKEN"
+
+def make_article_id(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()
 def has_good_content(text, min_length=1200):
     return text and len(text) >= min_length
 
@@ -155,7 +160,7 @@ def normalize_article(item):
             content_status = "failed"
 
     return {
-        "id": item.get("id"),
+        "id": make_article_id(link),
         "title": html.unescape(item.get("title", "")),
         "url": link,
         "source": item.get("origin", {}).get("title"),

@@ -50,7 +50,7 @@ def save_article(article):
                 CAST(:content AS jsonb),
                 :content_status
             )
-            ON CONFLICT (id) DO UPDATE SET
+                ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 url = EXCLUDED.url,
                 source = EXCLUDED.source,
