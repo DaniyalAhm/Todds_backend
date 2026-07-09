@@ -1,9 +1,13 @@
 import json
+import uuid
 
 from flask import jsonify
 from sqlalchemy import text
 from werkzeug.security import generate_password_hash
 from db import engine
+from logging_utils import get_recent_logs
+from services.feed_registry import rebuild_feed_registry, get_feed_registry
+from services.miniflux_service import delete_feed as delete_miniflux_feed, ensure_feed, miniflux_enabled
 
 
 # -------------------------
@@ -14,6 +18,33 @@ def require_user(user_id):
     if not user_id:
         return {"error": "Not authenticated"}
     return None
+
+
+def require_admin(user_id):
+    user = retrieve_user_by_id(user_id)
+    if not user:
+        return {"error": "Not authenticated"}
+    if (user.get("privilege") or 0) < 1:
+        return {"error": "Admin access required"}
+    return None
+
+
+def update_user_privilege(user_id, privilege_level):
+    """Update a user's privilege level"""
+    with engine.begin() as conn:
+        result = conn.execute(
+            text("""
+                UPDATE users
+                SET privilege = :privilege
+                WHERE id = :user_id
+                RETURNING id, username, privilege
+            """),
+            {
+                "user_id": user_id,
+                "privilege": privilege_level
+            }
+        )
+        return dict(result.fetchone()._mapping) if result.rowcount > 0 else None
 
 
 def category_exists_db(conn, user_id, category_id):
@@ -57,6 +88,27 @@ def feed_exists_db(conn, user_id, category_id, feed_id):
     ).scalar()
 
 
+def feed_url_exists_in_any_category_db(conn, user_id, feed_url):
+    return conn.execute(
+        text("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(categories) AS category,
+                     jsonb_array_elements(
+                        COALESCE(category -> 'feeds', '[]'::jsonb)
+                     ) AS feed_item
+                WHERE feed_item ->> 'url' = :feed_url
+            )
+            FROM users
+            WHERE id = :user_id
+        """),
+        {
+            "user_id": user_id,
+            "feed_url": feed_url
+        }
+    ).scalar()
+
+
 def validate_category_data(data):
     category_id = data.get("id")
     category_name = data.get("name")
@@ -89,10 +141,23 @@ def validate_feed_data(data):
     if not feed.get("url"):
         return None, None, {"error": "Feed URL is required"}
 
+    try:
+        request_limit = int(feed.get("request_limit", 50))
+    except (TypeError, ValueError):
+        return None, None, {"error": "Request limit must be a number"}
+
+    if request_limit < 1 or request_limit > 200:
+        return None, None, {"error": "Request limit must be between 1 and 200"}
+
     feed_obj = {
         "id": feed.get("id"),
         "title": feed.get("title"),
-        "url": feed.get("url")
+        "url": feed.get("url"),
+        "type": feed.get("type") or "rss",
+        "source_kind": feed.get("source_kind") or "direct",
+        "route": feed.get("route"),
+        "miniflux_feed_id": feed.get("miniflux_feed_id"),
+        "request_limit": request_limit,
     }
 
     return category_id, feed_obj, None
@@ -139,6 +204,51 @@ def add_category_db(user_id, data):
     }
 
 
+def remove_category_db(user_id, category_id):
+    error = require_user(user_id)
+    if error:
+        return error
+
+    if not category_id:
+        return {"error": "Category ID is required"}
+
+    with engine.begin() as conn:
+        existing_categories = conn.execute(text("""
+            SELECT categories
+            FROM users
+            WHERE id = :user_id
+        """), {"user_id": user_id}).scalar()
+
+        if existing_categories is None:
+            return {"error": "User not found"}
+
+        categories = json.loads(existing_categories) if isinstance(existing_categories, str) else existing_categories
+        categories = categories or []
+
+        updated_categories = [
+            category for category in categories
+            if isinstance(category, dict) and category.get("id") != category_id
+        ]
+
+        if len(updated_categories) == len(categories):
+            return {"error": "Category not found", "category_id": category_id}
+
+        conn.execute(text("""
+            UPDATE users
+            SET categories = CAST(:categories AS jsonb)
+            WHERE id = :user_id
+        """), {
+            "user_id": user_id,
+            "categories": json.dumps(updated_categories),
+        })
+
+    rebuild_feed_registry()
+    return {
+        "message": "Category removed successfully",
+        "category_id": category_id,
+    }
+
+
 # -------------------------
 # Feed functions
 # -------------------------
@@ -152,12 +262,19 @@ def add_feed_to_category_db(user_id, data):
     if error:
         return error
 
+    if miniflux_enabled():
+        miniflux_feed = ensure_feed(feed_obj["url"], feed_obj["title"])
+        feed_obj["miniflux_feed_id"] = miniflux_feed.get("id")
+
     with engine.begin() as conn:
         if not category_exists_db(conn, user_id, category_id):
             return {"error": "Category not found", "category_id": category_id}
 
         if feed_exists_db(conn, user_id, category_id, feed_obj["id"]):
-            return {"error": "Feed already exists", "feed_id": feed_obj["id"]}
+            return {"error": "Feed already exists in this category", "feed_id": feed_obj["id"]}
+
+        if feed_url_exists_in_any_category_db(conn, user_id, feed_obj["url"]):
+            return {"error": "A feed with this URL already exists in one of your categories", "feed_url": feed_obj["url"]}
 
         conn.execute(
             text("""
@@ -186,6 +303,7 @@ def add_feed_to_category_db(user_id, data):
                 "feed_array": json.dumps([feed_obj])
             }
         )
+    rebuild_feed_registry()
 
     return {
         "message": "Feed added successfully",
@@ -199,7 +317,10 @@ def remove_feed_from_category_db(user_id, data):
         return error
 
     category_id = data.get("category_id")
-    feed_id = data.get("feed")['id']
+    feed_payload = data.get("feed") or {}
+    feed_id = feed_payload['id']
+    feed_url = feed_payload.get("url")
+    miniflux_feed_id = feed_payload.get("miniflux_feed_id")
 
     if not category_id:
         return {"error": "Category ID is required"}
@@ -246,6 +367,15 @@ def remove_feed_from_category_db(user_id, data):
                 "feed_id": feed_id
             }
         )
+    rebuild_feed_registry()
+
+    if miniflux_enabled() and miniflux_feed_id and feed_url:
+        remaining = get_feed_registry()
+        if not any(feed.get("url") == feed_url for feed in remaining):
+            try:
+                delete_miniflux_feed(int(miniflux_feed_id))
+            except Exception:
+                print(f"Warning: Could not delete Miniflux feed {miniflux_feed_id}")
 
     return {
         "message": "Feed removed successfully",
@@ -253,10 +383,90 @@ def remove_feed_from_category_db(user_id, data):
     }
 
 
+def update_feed_request_limit_db(feed_url: str, request_limit: int):
+    if not feed_url:
+        return {"error": "Feed URL is required"}
+
+    if request_limit < 1 or request_limit > 200:
+        return {"error": "Request limit must be between 1 and 200"}
+
+    updated_any = False
+    with engine.begin() as conn:
+        users = conn.execute(text("""
+            SELECT id, categories
+            FROM users
+            ORDER BY id
+        """)).mappings().all()
+
+        for user in users:
+            categories = user.get("categories") or []
+            if isinstance(categories, str):
+                categories = json.loads(categories)
+
+            changed = False
+            for category in categories:
+                if not isinstance(category, dict):
+                    continue
+                for feed in category.get("feeds", []):
+                    if isinstance(feed, dict) and (feed.get("url") or "").strip() == feed_url:
+                        feed["request_limit"] = request_limit
+                        changed = True
+
+            if changed:
+                conn.execute(text("""
+                    UPDATE users
+                    SET categories = CAST(:categories AS jsonb)
+                    WHERE id = :user_id
+                """), {
+                    "user_id": user["id"],
+                    "categories": json.dumps(categories),
+                })
+                updated_any = True
+
+        if updated_any:
+            conn.execute(text("""
+                UPDATE feed_sources
+                SET request_limit = :request_limit,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE url = :feed_url
+            """), {
+                "feed_url": feed_url,
+                "request_limit": request_limit,
+            })
+
+    if not updated_any:
+        return {"error": "Feed not found"}
+
+    rebuild_feed_registry()
+    return {"message": "Feed request limit updated", "url": feed_url, "request_limit": request_limit}
+
+
 
 # -------------------------
-# User Fuctions
+# User Functions
 # -------------------------
+
+def retrieve_user(username):
+    with engine.begin() as conn:
+        result = conn.execute(
+            text("""
+                SELECT *
+                FROM users
+                WHERE username = :username
+                LIMIT 1;
+            """),
+            {
+                "username": username,
+            }
+        )
+
+        user = result.mappings().first()
+
+    if not user:
+        return None
+
+    return dict(user)
+
 
 def retrieve_user_by_id(id):
     with engine.begin() as conn:
@@ -274,38 +484,95 @@ def retrieve_user_by_id(id):
 
         user = result.mappings().first()
 
-    return dict(user)
+    return dict(user) if user else None
 
-def get_privilaged():
+
+def retrieve_user_by_public_id(public_id):
+    with engine.begin() as conn:
+        result = conn.execute(
+            text("""
+                SELECT *
+                FROM users
+                WHERE public_id = :public_id
+                LIMIT 1;
+            """),
+            {
+                "public_id": public_id,
+            }
+        )
+        user = result.mappings().first()
+
+    return dict(user) if user else None
+
+def get_all_feed_sources():
+    """Collect all unique RSS feed URLs from the shared feed registry."""
+    try:
+        return get_feed_registry()
+    except Exception as e:
+        print(f"Error collecting feed sources: {e}")
+        return []
+
+
+def admin_overview():
+    with engine.begin() as conn:
+        totals = conn.execute(text("""
+            SELECT
+                (SELECT COUNT(*) FROM users) AS total_users,
+                (SELECT COUNT(*) FROM articles) AS total_articles,
+                (SELECT COUNT(*) FROM feed_sources) AS total_feed_sources
+        """)).mappings().one()
+
+        users = conn.execute(text("""
+            SELECT id, public_id, username, name, email, privilege, created_at
+            FROM users
+            ORDER BY created_at DESC, id DESC
+        """)).mappings().all()
+
+    return {
+        "totals": dict(totals),
+        "recent_users": [dict(user) for user in users[:10]],
+        "logs": get_recent_logs(limit=50),
+    }
+
+
+def admin_users():
     with engine.begin() as conn:
         result = conn.execute(text("""
-            SELECT *
+            SELECT id, public_id, username, name, email, privilege, categories, created_at
             FROM users
-            WHERE privilege=0;
+            ORDER BY created_at DESC, id DESC
         """))
+        users = [dict(row._mapping) for row in result]
 
-        articles = [dict(row._mapping) for row in result]
+    return users
 
-    return jsonify(articles)
 
-def create_user(user,privilege=10):
+def admin_logs(limit: int = 100):
+    return get_recent_logs(limit=limit)
+
+def create_user(user, privilege=0):
     username = user.get("username")
     password = user.get("password")
 
+    if not username or not password or not user.get("email"):
+        raise ValueError("username, password, and email are required")
 
+    if len(password) < 8:
+        raise ValueError("Password must be at least 8 characters")
 
     name = user.get("name")
     email = user.get("email")
     categories = user.get("categories", [])
+    # Allow privilege override from user dict
+    effective_privilege = user.get("privilege", privilege)
 
     password_hash = generate_password_hash(password)
 
-    if not username or not password or not email:
-        raise ValueError("username, password, and email are required")
     with engine.begin() as conn:
         result = conn.execute(text("""
             INSERT INTO users (
                 username,
+                public_id,
                 password_hash,
                 name,
                 email,
@@ -314,20 +581,22 @@ def create_user(user,privilege=10):
             )
             VALUES (
                 :username,
+                :public_id,
                 :password_hash,
                 :name,
                 :email,
                 CAST(:categories AS jsonb),
                 :privilege
             )
-            RETURNING id, username, name, email, categories, created_at;
+            RETURNING id, public_id, username, name, email, categories, privilege, created_at;
         """), {
             "username": username,
+            "public_id": uuid.uuid4().hex,
             "password_hash": password_hash,
             "name": name,
             "email": email,
             "categories": json.dumps(categories),
-            "privilege": privilege
+            "privilege": effective_privilege
         })
 
         return dict(result.fetchone()._mapping)

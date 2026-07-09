@@ -1,38 +1,257 @@
-from flask import Flask
-from flask_cors import CORS 
 import os
-import requests
 from flask import Blueprint, request, jsonify, session
-import json
-from format import *
-from db import * 
-from sqlalchemy import create_engine
-from werkzeug.security import generate_password_hash, check_password_hash
-from services.article_service import *
-from services.users_service import *
-from services.freshrss_service import *
+from format import make_article_id
+from logging_utils import get_logger
+from services.article_service import get_article_by_id, get_articles_from_db, save_article
+from services.users_service import get_all_feed_sources, retrieve_user_by_id
+from services.rss_service import fetch_articles_from_feeds
+from services.article_parser import parse_article
 
 
 article_bp = Blueprint("article", __name__, url_prefix="/api")
+INGEST_ENRICH_LIMIT = int(os.getenv("INGEST_ENRICH_LIMIT", "10"))
+logger = get_logger(__name__)
+
+
+def existing_parse_is_complete(article):
+    if not article or article.get("content_status") in ("summary_only", "failed", None):
+        return False
+    metadata = article.get("metadata") or {}
+    content = article.get("content") or []
+    has_content = bool(metadata.get("content_text") or metadata.get("content_html") or content)
+    has_metadata = bool(article.get("title") and (article.get("published") or article.get("author") or article.get("source") or article.get("thumbnail")))
+    return has_content and has_metadata
+
+
+def enrich_articles_after_ingest(entries, limit=INGEST_ENRICH_LIMIT):
+    enriched_count = 0
+    failed_count = 0
+
+    for entry in entries:
+        if enriched_count >= limit:
+            break
+
+        if entry.get("content_status") != "summary_only":
+            continue
+
+        url = (entry.get("url") or "").strip()
+        if not url:
+            continue
+
+        try:
+            parsed = parse_article(url)
+            if parsed.get("content_status") == "failed":
+                failed_count += 1
+                continue
+
+            article = dict(entry)
+            article.update({
+                "title": parsed.get("title") or article.get("title"),
+                "url": parsed.get("url") or article.get("url"),
+                "source": parsed.get("source") or article.get("source"),
+                "author": parsed.get("author") or article.get("author"),
+                "published": parsed.get("published") if parsed.get("published") is not None else article.get("published"),
+                "thumbnail": parsed.get("thumbnail") or article.get("thumbnail"),
+                "photos": parsed.get("photos") or article.get("photos", []),
+                "content_status": parsed.get("content_status") or article.get("content_status"),
+            })
+
+            metadata = dict(article.get("metadata") or {})
+            metadata.update(parsed.get("metadata") or {})
+            if parsed.get("content_text"):
+                metadata["content_text"] = parsed["content_text"]
+            if parsed.get("content_html"):
+                metadata["content_html"] = parsed["content_html"]
+            article["metadata"] = metadata
+            save_article(article)
+            enriched_count += 1
+        except Exception as e:
+            failed_count += 1
+            logger.warning("Could not enrich article %s: %s", url, e)
+
+    return {
+        "enriched_count": enriched_count,
+        "enrich_failed_count": failed_count,
+    }
+
+
+def build_persistable_article(entry):
+    if entry.get("content_status") == "full" and existing_parse_is_complete(entry):
+        return entry
+
+    url = (entry.get("url") or "").strip()
+    if not url:
+        return None
+
+    parsed = parse_article(url)
+    if parsed.get("content_status") != "full":
+        return None
+
+    article = dict(entry)
+    article.update({
+        "title": parsed.get("title") or article.get("title"),
+        "url": parsed.get("url") or article.get("url"),
+        "source": parsed.get("source") or article.get("source"),
+        "author": parsed.get("author") or article.get("author"),
+        "published": parsed.get("published") if parsed.get("published") is not None else article.get("published"),
+        "thumbnail": parsed.get("thumbnail") or article.get("thumbnail"),
+        "photos": parsed.get("photos") or article.get("photos", []),
+        "content_status": parsed.get("content_status") or article.get("content_status"),
+    })
+
+    metadata = dict(article.get("metadata") or {})
+    metadata.update(parsed.get("metadata") or {})
+    if parsed.get("content_text"):
+        metadata["content_text"] = parsed["content_text"]
+    if parsed.get("content_html"):
+        metadata["content_html"] = parsed["content_html"]
+    article["metadata"] = metadata
+    article["content"] = parsed.get("content") or article.get("content") or []
+    article["summary"] = parsed.get("summary") or article.get("summary")
+    return article
+
+def sync_articles_from_feeds(enrich=True):
+    """Fetch saved RSS feeds directly and save articles to the database."""
+    feeds = get_all_feed_sources()
+    
+    if not feeds:
+        return {
+            "message": "No feeds found",
+            "saved_count": 0,
+            "feeds_checked": 0
+        }
+    
+    rss_feeds = [feed for feed in feeds if feed.get("type", "rss") == "rss"]
+    entries = fetch_articles_from_feeds(rss_feeds, limit_per_feed=50)
+    entries.sort(key=lambda article: article.get("published") or 0, reverse=True)
+    
+    saved_count = 0
+    parse_failed_count = 0
+    for entry in entries:
+        try:
+            article = build_persistable_article(entry)
+            if not article:
+                parse_failed_count += 1
+                continue
+            save_article(article)
+            saved_count += 1
+        except Exception as e:
+            logger.warning("Could not save article %s: %s", entry.get("id"), e)
+            continue
+
+    enrichment = {"enriched_count": 0, "enrich_failed_count": 0}
+    if enrich:
+        enrichment = enrich_articles_after_ingest(entries)
+
+    return {
+        "message": f"Checked {len(feeds)} feeds, saved {saved_count} articles",
+        "saved_count": saved_count,
+        "feeds_checked": len(feeds),
+        "entries_found": len(entries),
+        "parse_failed_count": parse_failed_count,
+        "enriched_count": enrichment["enriched_count"],
+        "enrich_failed_count": enrichment["enrich_failed_count"],
+    }
+
 @article_bp.route("/ingest/", methods=["POST"])
 def ingest_articles():
-
-    items = make_api_request()
-    saved_count = 0
-
-    for item in items:
-        article = normalize_article(item)
-        save_article(article)
-        saved_count += 1
-
-    return jsonify({
-        "message": "Articles ingested",
-        "saved_count": saved_count
-    }), 201
+    if "user_id" not in session:
+        return jsonify({"error": "Authorization required"}), 401
+    try:
+        sync_result = sync_articles_from_feeds(enrich=False)
+        return jsonify({
+            "message": sync_result["message"],
+            "saved_count": sync_result["saved_count"],
+            "feeds_checked": sync_result["feeds_checked"],
+            "entries_found": sync_result.get("entries_found", 0),
+            "parse_failed_count": sync_result.get("parse_failed_count", 0),
+            "enriched_count": sync_result.get("enriched_count", 0),
+            "enrich_failed_count": sync_result.get("enrich_failed_count", 0),
+        }), 200
+    except Exception:
+        logger.exception("Failed to refresh articles")
+        return jsonify({"error": "Failed to refresh articles"}), 500
 
 @article_bp.route("/fetch/", methods=["GET"])
 def get_articles():
+    if "user_id" not in session:
+        return jsonify({"error": "Authorization required"}), 401
+    category_id = request.args.get("category_id")
+    articles = get_articles_from_db()
+    if not articles:
+        sync_articles_from_feeds()
+        articles = get_articles_from_db()
 
-    articles= get_articles_from_db()
-    #articles = [x for x in articles if (x['content_status'] != 'summary_only' and x['content_status'] != "failed")]
-    return jsonify(articles),200
+    if category_id:
+        user_data = retrieve_user_by_id(session["user_id"])
+        if user_data:
+            for cat in user_data.get("categories", []):
+                if cat.get("id") == category_id:
+                    feed_urls = {f.get("url") for f in cat.get("feeds", []) if f.get("url")}
+                    articles = [a for a in articles if a.get("feed_url") in feed_urls]
+                    break
+
+    return jsonify(articles), 200
+
+@article_bp.route("/articles/parse", methods=["POST"])
+def parse_article_route():
+    if "user_id" not in session:
+        return jsonify({"error": "Authorization required"}), 401
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+
+    if not url:
+        return jsonify({"error": "Article URL is required"}), 400
+
+    if not url.startswith(("http://", "https://")):
+        return jsonify({"error": "Invalid URL scheme"}), 400
+
+    article_id = make_article_id(url)
+    existing = get_article_by_id(article_id)
+
+    if existing_parse_is_complete(existing) and not data.get("force"):
+        content_html = None
+        if existing.get("metadata"):
+            content_html = existing["metadata"].get("content_html")
+
+        return jsonify({
+            "url": existing.get("url", url),
+            "title": existing.get("title", ""),
+            "author": existing.get("author", ""),
+            "date": existing.get("published", ""),
+            "source": existing.get("source", ""),
+            "published": existing.get("published"),
+            "thumbnail": existing.get("thumbnail"),
+            "photos": existing.get("photos", []),
+            "content_text": "\n".join(existing.get("content", [])),
+            "content_html": content_html or "",
+            "content_status": existing.get("content_status", "full"),
+            "metadata": existing.get("metadata", {}),
+        }), 200
+
+    result = parse_article(url)
+
+    if result["content_status"] == "failed":
+        logger.warning("Article parse failed for %s: %s", url, result.get("metadata", {}).get("download_diagnostics"))
+        if "Could not download" in result.get("error", ""):
+            return jsonify(result), 502
+        return jsonify(result), 200
+
+    try:
+        content_text = result.get("content_text", "")
+        content_html = result.get("content_html", "")
+        article = dict(result)
+        article.pop("date", None)
+        article.pop("content_text", None)
+        article.pop("content_html", None)
+        metadata = dict(article.get("metadata") or {})
+        if content_text:
+            metadata["content_text"] = content_text
+        if content_html:
+            metadata["content_html"] = content_html
+        article["metadata"] = metadata
+        save_article(article)
+    except Exception:
+        logger.exception("Could not save parsed article %s", result.get("id", article_id))
+
+    return jsonify(result), 200
