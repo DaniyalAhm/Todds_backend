@@ -117,6 +117,7 @@ class TestArticleMetadata(unittest.TestCase):
         expected_id = hashlib.sha256("https://example.com/canonical-story".encode("utf-8")).hexdigest()
         self.assertEqual(article["id"], expected_id)
         self.assertEqual(article["url"], "https://example.com/canonical-story")
+        self.assertEqual(article["date"], 1705312800)
         self.assertEqual(article["published"], 1705312800)
         self.assertEqual(article["metadata"]["content_length"], 62)
 

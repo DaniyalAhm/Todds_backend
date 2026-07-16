@@ -2,6 +2,7 @@ from flask import Blueprint, jsonify, request, session
 from werkzeug.security import check_password_hash
 from services.users_service import create_user, retrieve_user, retrieve_user_by_id
 from logging_utils import get_logger
+from rate_limiter import rate_limit
 import secrets
 
 logger = get_logger(__name__)
@@ -30,6 +31,7 @@ def get_setup_state():
 
 
 @auth_bp.route("/login", methods=["POST"])
+@rate_limit
 def login():
     data = request.get_json()
 
@@ -54,6 +56,7 @@ def login():
     
     # Clear sensitive session data
     session.clear()
+    session.permanent = True
     
     # Set secure session variables
     session["user_id"] = user["id"]
@@ -83,7 +86,8 @@ def login():
             "email": user["email"],
             "privilege": user["privilege"],
             "categories": user["categories"],
-        }
+        },
+        "csrf_token": session["_csrf_token"],
     }), 200
 
 

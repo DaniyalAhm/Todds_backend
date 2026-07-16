@@ -384,6 +384,7 @@ def normalized_article(
         "feed_title": feed_title,
         "author": author or metadata.get("author") or "",
         "guid": guid,
+        "date": published if published is not None else metadata.get("published"),
         "published": published if published is not None else metadata.get("published"),
         "thumbnail": thumbnail or metadata.get("image"),
         "photos": photos or [],

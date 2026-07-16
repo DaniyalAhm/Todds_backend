@@ -52,6 +52,7 @@ def init_db():
                 feed_title TEXT,
                 author TEXT,
                 guid TEXT,
+                date BIGINT,
                 published BIGINT,
                 thumbnail TEXT,
                 summary TEXT,
@@ -66,8 +67,10 @@ def init_db():
         conn.execute(text("ALTER TABLE articles ADD COLUMN IF NOT EXISTS feed_title TEXT;"))
         conn.execute(text("ALTER TABLE articles ADD COLUMN IF NOT EXISTS author TEXT;"))
         conn.execute(text("ALTER TABLE articles ADD COLUMN IF NOT EXISTS guid TEXT;"))
+        conn.execute(text("ALTER TABLE articles ADD COLUMN IF NOT EXISTS date BIGINT;"))
         conn.execute(text("ALTER TABLE articles ADD COLUMN IF NOT EXISTS photos JSONB DEFAULT '[]'::jsonb;"))
         conn.execute(text("ALTER TABLE articles ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;"))
+        conn.execute(text("UPDATE articles SET date = published WHERE date IS NULL AND published IS NOT NULL;"))
         conn.execute(text("ALTER TABLE articles DROP CONSTRAINT IF EXISTS articles_title_key;"))
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS feed_sources (

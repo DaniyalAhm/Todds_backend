@@ -5,6 +5,7 @@ from typing import Dict, List, Optional
 from format import clean_html, make_article_id, make_preview
 from services.article_metadata import normalized_article, parse_datetime
 from services.http_client import HTTP_SESSION
+from services.rss_fetcher import rss_debug
 
 
 MINIFLUX_URL = os.getenv("MINIFLUX_URL", "http://miniflux:8080").rstrip("/")
@@ -213,6 +214,10 @@ def miniflux_entry_to_article(entry: Dict, feed: Dict, feed_categories: Optional
 
 def fetch_articles_for_feed(feed: Dict, limit: int = 50) -> List[Dict]:
     ensured = ensure_feed(feed.get("url", ""), feed.get("title", ""))
-    refresh_feed(ensured["id"])
-    entries = get_feed_entries(ensured["id"], limit=limit)
+    feed_id = ensured.get("id")
+    if feed_id is None:
+        rss_debug(f"Miniflux feed response missing 'id' for {feed.get('url', '')}", "failure")
+        return []
+    refresh_feed(feed_id)
+    entries = get_feed_entries(feed_id, limit=limit)
     return [miniflux_entry_to_article(entry, ensured, feed.get("categories", [])) for entry in entries if entry.get("url")]

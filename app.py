@@ -20,11 +20,14 @@ logger.info("Direct RSS feed parsing enabled")
 app = Flask(__name__)
 app.url_map.strict_slashes = False
 
-# Use a strong randomly generated secret key if none is provided
+# Use a strong randomly generated secret key if none is provided or if it's a placeholder
 SECRET_KEY = settings.secret_key
-if not SECRET_KEY:
+if not SECRET_KEY or SECRET_KEY in ("generate_secure_random_key_here", "change_me", "secret"):
     SECRET_KEY = secrets.token_hex(32)
-    print("Warning: No SECRET_KEY set. Using a randomly generated one. Set SECRET_KEY in environment for production.")
+    if settings.secret_key:
+        logger.warning("SECRET_KEY is set to a known placeholder value. Using a randomly generated one instead.")
+    else:
+        logger.warning("No SECRET_KEY set. Using a randomly generated one. Set SECRET_KEY in environment for production.")
 app.secret_key = SECRET_KEY
 
 # Configure CORS with more restrictive settings
@@ -41,11 +44,22 @@ CORS(
     supports_credentials=True,
     origins=cors_origins_list,
     methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Content-Type", "Authorization"]
+    expose_headers=["X-CSRF-Token"],
+    allow_headers=["Content-Type", "Authorization", "X-CSRF-Token"]
 )
 
 init_db()
 start_scheduler(sync_articles_from_feeds)
+
+# Run an initial feed sync on startup in a background thread
+import threading
+def _initial_sync():
+    try:
+        logger.info("Running initial feed sync on startup")
+        sync_articles_from_feeds(enrich=False)
+    except Exception:
+        logger.exception("Initial feed sync on startup failed")
+threading.Thread(target=_initial_sync, name="startup-feed-sync", daemon=True).start()
 
 app.register_blueprint(auth_bp)
 app.register_blueprint(article_bp)
@@ -71,7 +85,7 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE=session_cookie_samesite,
     SESSION_COOKIE_SECURE=session_cookie_secure,
-    PERMANENT_SESSION_LIFETIME=3600,  # 1 hour session timeout
+    PERMANENT_SESSION_LIFETIME=settings.permanent_session_lifetime,
 )
 
 # Sanitize user inputs to prevent XSS and injection attacks
@@ -83,37 +97,7 @@ def sanitize_input(input_str: str) -> str:
     import html
     return html.escape(input_str)
 
-# Rate limiting decorator for API endpoints (minimal implementation)
-from functools import wraps
-from collections import defaultdict
-import time
-
-rate_limit_store = defaultdict(list)
-MAX_REQUESTS_PER_MINUTE = 60
-
-def rate_limit():
-    def decorator(f):
-        @wraps(f)
-        def decorated_function(*args, **kwargs):
-            # Simple IP-based rate limiting
-            client_ip = request.remote_addr or 'unknown'
-            now = time.time()
-            
-            # Remove old requests (older than 1 minute)
-            rate_limit_store[client_ip] = [req_time for req_time in rate_limit_store[client_ip] if now - req_time < 60]
-            
-            # Check if limit exceeded
-            if len(rate_limit_store[client_ip]) >= MAX_REQUESTS_PER_MINUTE:
-                logger.warning(f"Rate limiting triggered for IP: {client_ip}")
-                from flask import jsonify
-                return jsonify({"error": "Too many requests"}), 429
-            
-            # Add current request timestamp
-            rate_limit_store[client_ip].append(now)
-            
-            return f(*args, **kwargs)
-        return decorated_function
-    return decorator
+from rate_limiter import rate_limit
 
 # Security headers middleware
 @app.after_request
@@ -153,15 +137,27 @@ def check_first_time_setup():
         logger.error(f"Error checking first-time setup: {e}")
         return jsonify({"error": "Could not determine setup state"}), 500
 
-# Add CSRF protection (this is a minimal implementation)
+# CSRF token management
+def ensure_csrf_token():
+    if "_csrf_token" not in session or not session["_csrf_token"]:
+        session["_csrf_token"] = secrets.token_hex(32)
+    return session["_csrf_token"]
+
+# Add CSRF protection
 @app.before_request
 def csrf_protect():
     if request.method in ["POST", "PUT", "DELETE"]:
-        token = request.headers.get('X-CSRF-Token') or request.form.get('_csrf')
-        if not token:
-            # For simplicity, we're only adding basic token checks
-            # In a full implementation, a proper CSRF token system would be needed
-            pass
+        if request.path.startswith("/api/login") or request.path.startswith("/api/create_user") or request.path.startswith("/api/first-time-setup"):
+            return
+        token = request.headers.get('X-CSRF-Token')
+        session_token = session.get("_csrf_token")
+        if not token or not session_token or not secrets.compare_digest(token, session_token):
+            return jsonify({"error": "CSRF token missing or invalid"}), 403
+
+@app.route("/api/csrf-token", methods=["GET"])
+def get_csrf_token():
+    token = ensure_csrf_token()
+    return jsonify({"csrf_token": token}), 200
 
 if __name__ == '__main__':
     debug = os.getenv("FLASK_DEBUG", "false").lower() in {"true", "1"}

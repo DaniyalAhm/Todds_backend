@@ -6,10 +6,12 @@ from services.users_service import (
     admin_overview,
     admin_users,
     get_all_feed_sources,
+    get_default_categories,
     remove_category_db,
     remove_feed_from_category_db,
     require_admin,
     retrieve_user_by_id,
+    update_default_categories,
     update_feed_request_limit_db,
 )
 from services.rss_service import fetch_articles_from_feeds
@@ -192,6 +194,43 @@ def update_feed_request_limit():
         return jsonify(result), 404 if result["error"] == "Feed not found" else 400
 
     return jsonify(result), 200
+
+
+@user_bp.route("/admin/default-categories", methods=["GET"])
+def get_default_categories_route():
+    if "user_id" not in session:
+        return jsonify({"error": "Authorization required"}), 401
+
+    error = require_admin(session["user_id"])
+    if error:
+        return jsonify(error), 403
+
+    return jsonify({
+        "message": "Default categories retrieved successfully",
+        "data": get_default_categories(),
+    }), 200
+
+
+@user_bp.route("/admin/default-categories", methods=["POST"])
+def update_default_categories_route():
+    if "user_id" not in session:
+        return jsonify({"error": "Authorization required"}), 401
+
+    error = require_admin(session["user_id"])
+    if error:
+        return jsonify(error), 403
+
+    data = request.get_json(silent=True) or {}
+
+    try:
+        categories = update_default_categories(data.get("categories") or [])
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    return jsonify({
+        "message": "Default categories updated",
+        "data": categories,
+    }), 200
 
 
 @user_bp.route("/admin/ingest-schedule", methods=["GET"])

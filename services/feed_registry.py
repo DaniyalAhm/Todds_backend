@@ -8,7 +8,6 @@ def rebuild_feed_registry():
     if engine is None:
         return
     with engine.begin() as conn:
-        conn.execute(text("DELETE FROM feed_sources"))
         result = conn.execute(text("SELECT categories FROM users"))
         feeds_by_url = {}
         for row in result.mappings():
@@ -49,6 +48,8 @@ def rebuild_feed_registry():
                     if category_name and category_name not in existing["categories"]:
                         existing["categories"].append(category_name)
 
+        active_urls = set(feeds_by_url.keys())
+
         for feed in feeds_by_url.values():
             conn.execute(
                 text("""
@@ -74,6 +75,12 @@ def rebuild_feed_registry():
                     "request_limit": int(feed.get("request_limit") or 50),
                     "categories": json.dumps(feed["categories"]),
                 },
+            )
+
+        if active_urls:
+            conn.execute(
+                text("DELETE FROM feed_sources WHERE url NOT IN :active_urls"),
+                {"active_urls": tuple(active_urls)},
             )
 
 

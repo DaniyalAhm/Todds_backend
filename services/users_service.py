@@ -9,6 +9,8 @@ from logging_utils import get_recent_logs
 from services.feed_registry import rebuild_feed_registry, get_feed_registry
 from services.miniflux_service import delete_feed as delete_miniflux_feed, ensure_feed, miniflux_enabled
 
+DEFAULT_CATEGORIES_KEY = "default_categories"
+
 
 # -------------------------
 # Shared helpers
@@ -125,6 +127,109 @@ def validate_category_data(data):
     return category, None
 
 
+def normalize_categories(categories):
+    if isinstance(categories, str):
+        categories = json.loads(categories)
+    return categories or []
+
+
+def get_default_categories():
+    if engine is None:
+        return []
+    with engine.begin() as conn:
+        row = conn.execute(text("""
+            SELECT value
+            FROM app_settings
+            WHERE key = :key
+        """), {"key": DEFAULT_CATEGORIES_KEY}).scalar()
+
+    if row is None:
+        return []
+
+    categories = json.loads(row) if isinstance(row, str) else row
+    return normalize_categories(categories)
+
+
+def merge_default_categories(categories, default_categories=None):
+    default_categories = normalize_categories(default_categories if default_categories is not None else get_default_categories())
+    merged = [dict(category) for category in normalize_categories(categories)]
+    existing_ids = {
+        category.get("id")
+        for category in merged
+        if isinstance(category, dict) and category.get("id")
+    }
+
+    for category in default_categories:
+        if not isinstance(category, dict):
+            continue
+        category_id = category.get("id")
+        if not category_id or category_id in existing_ids:
+            continue
+        merged.append({
+            "id": category_id,
+            "name": category.get("name") or category_id,
+            "feeds": [],
+        })
+        existing_ids.add(category_id)
+
+    return merged
+
+
+def apply_default_categories_to_all_users(default_categories):
+    normalized_defaults = normalize_categories(default_categories)
+    with engine.begin() as conn:
+        users = conn.execute(text("""
+            SELECT id, categories
+            FROM users
+            ORDER BY id
+        """)).mappings().all()
+
+        for user in users:
+            categories = normalize_categories(user.get("categories"))
+            merged = merge_default_categories(categories, normalized_defaults)
+            if merged == categories:
+                continue
+            conn.execute(text("""
+                UPDATE users
+                SET categories = CAST(:categories AS jsonb)
+                WHERE id = :user_id
+            """), {
+                "user_id": user["id"],
+                "categories": json.dumps(merged),
+            })
+
+    rebuild_feed_registry()
+
+
+def update_default_categories(categories):
+    normalized = []
+    seen_ids = set()
+
+    for item in normalize_categories(categories):
+        category, error = validate_category_data(item or {})
+        if error:
+            raise ValueError(error["error"])
+        if category["id"] in seen_ids:
+            raise ValueError("Default category ids must be unique")
+        seen_ids.add(category["id"])
+        normalized.append(category)
+
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (:key, CAST(:value AS jsonb), CURRENT_TIMESTAMP)
+            ON CONFLICT (key) DO UPDATE SET
+                value = EXCLUDED.value,
+                updated_at = CURRENT_TIMESTAMP
+        """), {
+            "key": DEFAULT_CATEGORIES_KEY,
+            "value": json.dumps(normalized),
+        })
+
+    apply_default_categories_to_all_users(normalized)
+    return normalized
+
+
 def validate_feed_data(data):
     category_id = data.get("category_id")
     feed = data.get("feed", {})
@@ -211,6 +316,9 @@ def remove_category_db(user_id, category_id):
 
     if not category_id:
         return {"error": "Category ID is required"}
+
+    if any(category.get("id") == category_id for category in get_default_categories()):
+        return {"error": "Default categories cannot be removed", "category_id": category_id}
 
     with engine.begin() as conn:
         existing_categories = conn.execute(text("""
@@ -464,8 +572,9 @@ def retrieve_user(username):
 
     if not user:
         return None
-
-    return dict(user)
+    user = dict(user)
+    user["categories"] = merge_default_categories(user.get("categories"))
+    return user
 
 
 def retrieve_user_by_id(id):
@@ -484,7 +593,19 @@ def retrieve_user_by_id(id):
 
         user = result.mappings().first()
 
-    return dict(user) if user else None
+    if not user:
+        return None
+    user = dict(user)
+    merged_categories = merge_default_categories(user.get("categories"))
+    if merged_categories != normalize_categories(user.get("categories")):
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE users
+                SET categories = CAST(:categories AS jsonb)
+                WHERE id = :id
+            """), {"id": id, "categories": json.dumps(merged_categories)})
+    user["categories"] = merged_categories
+    return user
 
 
 def retrieve_user_by_public_id(public_id):
@@ -502,7 +623,11 @@ def retrieve_user_by_public_id(public_id):
         )
         user = result.mappings().first()
 
-    return dict(user) if user else None
+    if not user:
+        return None
+    user = dict(user)
+    user["categories"] = merge_default_categories(user.get("categories"))
+    return user
 
 def get_all_feed_sources():
     """Collect all unique RSS feed URLs from the shared feed registry."""
@@ -562,7 +687,7 @@ def create_user(user, privilege=0):
 
     name = user.get("name")
     email = user.get("email")
-    categories = user.get("categories", [])
+    categories = merge_default_categories(user.get("categories", []))
     # Allow privilege override from user dict
     effective_privilege = user.get("privilege", privilege)
 

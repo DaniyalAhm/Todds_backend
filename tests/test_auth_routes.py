@@ -65,6 +65,10 @@ class TestAuthRoutes(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["user"]["privilege"], 1)
+        set_cookie = response.headers.get("Set-Cookie", "")
+        self.assertIn("Expires=", set_cookie)
+        with self.client.session_transaction() as session:
+            self.assertTrue(session.permanent)
 
     @patch("routes.auth_routes.retrieve_user")
     @patch("routes.auth_routes.get_setup_state")

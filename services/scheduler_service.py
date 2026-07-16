@@ -12,7 +12,7 @@ from logging_utils import get_logger
 logger = get_logger(__name__)
 
 DEFAULT_SCHEDULE = {
-    "enabled": False,
+    "enabled": True,
     "time_utc": "08:00",
     "last_run_date": None,
 }

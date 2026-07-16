@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -25,6 +26,7 @@ class BackendConfig:
     cors_origins: list[str] = field(default_factory=lambda: env_csv("CORS_ORIGINS", "http://localhost:3000,http://localhost:3032"))
     session_cookie_secure: bool = env_bool("SESSION_COOKIE_SECURE", False)
     session_cookie_samesite: str = os.getenv("SESSION_COOKIE_SAMESITE", "Lax")
+    permanent_session_lifetime: timedelta = timedelta(days=int(os.getenv("PERMANENT_SESSION_DAYS", "30")))
     rss_debug: bool = env_bool("RSS_DEBUG", False)
     http_timeout_seconds: int = int(os.getenv("HTTP_TIMEOUT_SECONDS", "20"))
     use_crawlee_fallback: bool = env_bool("USE_CRAWLEE_FALLBACK", True)

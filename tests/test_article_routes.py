@@ -4,9 +4,19 @@ import sys
 import unittest
 from unittest.mock import patch
 
+from flask import Flask
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from routes.article_routes import enrich_articles_after_ingest, existing_parse_is_complete, sync_articles_from_feeds
+from routes.article_routes import (
+    article_bp,
+    enrich_articles_after_ingest,
+    existing_parse_is_complete,
+    get_ingest_job_state,
+    start_ingest_job_for_user,
+    sync_articles_from_feeds,
+    _set_ingest_job_state,
+)
 
 
 class TestSyncArticlesFromFeeds(unittest.TestCase):
@@ -100,6 +110,7 @@ class TestEnrichArticlesAfterIngest(unittest.TestCase):
             "url": "https://example.com/article",
             "source": "Example",
             "author": "Author",
+            "date": 123,
             "published": 123,
             "thumbnail": "https://example.com/thumb.jpg",
             "photos": ["https://example.com/thumb.jpg"],
@@ -123,6 +134,7 @@ class TestEnrichArticlesAfterIngest(unittest.TestCase):
         self.assertEqual(result["enriched_count"], 1)
         saved_article = mock_save.call_args[0][0]
         self.assertEqual(saved_article["content_status"], "full")
+        self.assertEqual(saved_article["date"], 123)
         self.assertEqual(saved_article["metadata"]["content_text"], "Parsed body text")
 
     @patch("routes.article_routes.save_article")
@@ -169,6 +181,92 @@ class TestExistingParseComplete(unittest.TestCase):
         }
 
         self.assertTrue(existing_parse_is_complete(article))
+
+
+class ImmediateThread:
+    def __init__(self, target=None, name=None, daemon=None):
+        self._target = target
+
+    def start(self):
+        if self._target:
+            self._target()
+
+
+class TestAsyncIngestRoutes(unittest.TestCase):
+    def setUp(self):
+        self.app = Flask(__name__)
+        self.app.secret_key = "test-secret"
+        self.app.register_blueprint(article_bp)
+        self.client = self.app.test_client()
+        _set_ingest_job_state(
+            status="idle",
+            started_at=None,
+            finished_at=None,
+            message="",
+            result=None,
+            error=None,
+            user_id=None,
+        )
+
+    @patch("routes.article_routes.threading.Thread", ImmediateThread)
+    @patch("routes.article_routes.sync_articles_from_feeds")
+    def test_start_ingest_job_completes_in_background(self, mock_sync):
+        mock_sync.return_value = {
+            "message": "Checked 1 feeds, saved 3 articles",
+            "saved_count": 3,
+            "feeds_checked": 1,
+        }
+
+        started, state = start_ingest_job_for_user(123)
+
+        self.assertTrue(started)
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["result"]["saved_count"], 3)
+        self.assertEqual(get_ingest_job_state()["status"], "completed")
+
+    def test_ingest_status_requires_auth(self):
+        response = self.client.get("/api/ingest/status")
+        self.assertEqual(response.status_code, 401)
+
+    @patch("routes.article_routes.threading.Thread", ImmediateThread)
+    @patch("routes.article_routes.sync_articles_from_feeds")
+    def test_ingest_post_returns_job_state(self, mock_sync):
+        mock_sync.return_value = {
+            "message": "Checked 2 feeds, saved 4 articles",
+            "saved_count": 4,
+            "feeds_checked": 2,
+        }
+
+        with self.client.session_transaction() as session:
+            session["user_id"] = 123
+
+        response = self.client.post("/api/ingest/")
+
+        self.assertEqual(response.status_code, 202)
+        payload = response.get_json()
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["result"]["saved_count"], 4)
+
+    def test_ingest_post_rejects_second_request_from_same_user(self):
+        _set_ingest_job_state(
+            status="running",
+            started_at="2026-07-09T00:00:00+00:00",
+            finished_at=None,
+            message="Article refresh started. This can take a while.",
+            result=None,
+            error=None,
+            user_id=123,
+        )
+
+        with self.client.session_transaction() as session:
+            session["user_id"] = 123
+
+        response = self.client.post("/api/ingest/")
+
+        self.assertEqual(response.status_code, 409)
+        payload = response.get_json()
+        self.assertEqual(payload["status"], "running")
+        self.assertIn("still running", payload["message"])
 
 
 if __name__ == "__main__":

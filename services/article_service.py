@@ -30,6 +30,7 @@ def get_articles_from_db():
                         feed_title,
                         author,
                         guid,
+                        date,
                         published,
                         thumbnail,
                         photos,
@@ -57,7 +58,7 @@ def save_article(article):
             text("""
                 SELECT
                     id, title, url, source, feed_url, feed_title,
-                    author, guid, published, thumbnail, photos,
+                    author, guid, date, published, thumbnail, photos,
                     content, summary, metadata, content_status
                 FROM articles
                 WHERE id = :id
@@ -77,6 +78,7 @@ def save_article(article):
                 feed_title,
                 author,
                 guid,
+                date,
                 published,
                 thumbnail,
                 photos,
@@ -94,6 +96,7 @@ def save_article(article):
                 :feed_title,
                 :author,
                 :guid,
+                :date,
                 :published,
                 :thumbnail,
                 CAST(:photos AS jsonb),
@@ -110,6 +113,7 @@ def save_article(article):
                 feed_title = EXCLUDED.feed_title,
                 author = EXCLUDED.author,
                 guid = EXCLUDED.guid,
+                date = EXCLUDED.date,
                 published = EXCLUDED.published,
                 thumbnail = EXCLUDED.thumbnail,
                 photos = EXCLUDED.photos,
@@ -126,6 +130,7 @@ def save_article(article):
             "feed_title": article.get("feed_title"),
             "author": article.get("author"),
             "guid": article.get("guid"),
+            "date": article.get("date"),
             "published": article.get("published"),
             "thumbnail": article.get("thumbnail"),
             "photos": json.dumps(article.get("photos") or []),
@@ -148,6 +153,7 @@ def get_articles(limit=1000):
                 feed_title,
                 author,
                 guid,
+                date,
                 published,
                 thumbnail,
                 photos,
@@ -179,7 +185,7 @@ def get_article_by_id(article_id: str):
                 text("""
                     SELECT
                         id, title, url, source, feed_url, feed_title,
-                        author, guid, published, thumbnail, photos,
+                        author, guid, date, published, thumbnail, photos,
                         content, summary, metadata, content_status
                     FROM articles
                     WHERE id = :id

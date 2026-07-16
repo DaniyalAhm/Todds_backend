@@ -1,4 +1,6 @@
 import os
+import threading
+from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify, session
 from format import make_article_id
 from logging_utils import get_logger
@@ -11,6 +13,111 @@ from services.article_parser import parse_article
 article_bp = Blueprint("article", __name__, url_prefix="/api")
 INGEST_ENRICH_LIMIT = int(os.getenv("INGEST_ENRICH_LIMIT", "10"))
 logger = get_logger(__name__)
+_ingest_job_lock = threading.Lock()
+_ingest_job_state = {
+    "status": "idle",
+    "started_at": None,
+    "finished_at": None,
+    "message": "",
+    "result": None,
+    "error": None,
+    "user_id": None,
+}
+
+
+def _timestamp_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def get_ingest_job_state():
+    with _ingest_job_lock:
+        return dict(_ingest_job_state)
+
+
+def _set_ingest_job_state(**updates):
+    with _ingest_job_lock:
+        _ingest_job_state.update(updates)
+        return dict(_ingest_job_state)
+
+
+def start_ingest_job():
+    with _ingest_job_lock:
+        if _ingest_job_state["status"] == "running":
+            return False, dict(_ingest_job_state)
+
+        _ingest_job_state.update({
+            "status": "running",
+            "started_at": _timestamp_now(),
+            "finished_at": None,
+            "message": "Article refresh started. This can take a while.",
+            "result": None,
+            "error": None,
+            "user_id": None,
+        })
+
+    def _run():
+        try:
+            result = sync_articles_from_feeds(enrich=False)
+            _set_ingest_job_state(
+                status="completed",
+                finished_at=_timestamp_now(),
+                message=result.get("message") or "Article refresh completed",
+                result=result,
+                error=None,
+            )
+        except Exception:
+            logger.exception("Failed to refresh articles")
+            _set_ingest_job_state(
+                status="failed",
+                finished_at=_timestamp_now(),
+                message="Failed to refresh articles",
+                result=None,
+                error="Failed to refresh articles",
+            )
+
+    threading.Thread(target=_run, name="manual-article-ingest", daemon=True).start()
+    return True, get_ingest_job_state()
+
+
+def start_ingest_job_for_user(user_id):
+    with _ingest_job_lock:
+        if _ingest_job_state["status"] == "running" and _ingest_job_state.get("user_id") == user_id:
+            current_state = dict(_ingest_job_state)
+            current_state["message"] = "Your article refresh is still running. Wait for it to finish before starting another one."
+            return False, current_state
+
+        _ingest_job_state.update({
+            "status": "running",
+            "started_at": _timestamp_now(),
+            "finished_at": None,
+            "message": "Article refresh started. This can take a while.",
+            "result": None,
+            "error": None,
+            "user_id": user_id,
+        })
+
+    def _run():
+        try:
+            result = sync_articles_from_feeds(enrich=False)
+            _set_ingest_job_state(
+                status="completed",
+                finished_at=_timestamp_now(),
+                message=result.get("message") or "Article refresh completed",
+                result=result,
+                error=None,
+            )
+        except Exception:
+            logger.exception("Failed to refresh articles")
+            _set_ingest_job_state(
+                status="failed",
+                finished_at=_timestamp_now(),
+                message="Failed to refresh articles",
+                result=None,
+                error="Failed to refresh articles",
+            )
+
+    threading.Thread(target=_run, name="manual-article-ingest", daemon=True).start()
+    return True, get_ingest_job_state()
 
 
 def existing_parse_is_complete(article):
@@ -50,6 +157,7 @@ def enrich_articles_after_ingest(entries, limit=INGEST_ENRICH_LIMIT):
                 "url": parsed.get("url") or article.get("url"),
                 "source": parsed.get("source") or article.get("source"),
                 "author": parsed.get("author") or article.get("author"),
+                "date": parsed.get("date") if parsed.get("date") is not None else article.get("date"),
                 "published": parsed.get("published") if parsed.get("published") is not None else article.get("published"),
                 "thumbnail": parsed.get("thumbnail") or article.get("thumbnail"),
                 "photos": parsed.get("photos") or article.get("photos", []),
@@ -93,6 +201,7 @@ def build_persistable_article(entry):
         "url": parsed.get("url") or article.get("url"),
         "source": parsed.get("source") or article.get("source"),
         "author": parsed.get("author") or article.get("author"),
+        "date": parsed.get("date") if parsed.get("date") is not None else article.get("date"),
         "published": parsed.get("published") if parsed.get("published") is not None else article.get("published"),
         "thumbnail": parsed.get("thumbnail") or article.get("thumbnail"),
         "photos": parsed.get("photos") or article.get("photos", []),
@@ -157,20 +266,16 @@ def sync_articles_from_feeds(enrich=True):
 def ingest_articles():
     if "user_id" not in session:
         return jsonify({"error": "Authorization required"}), 401
-    try:
-        sync_result = sync_articles_from_feeds(enrich=False)
-        return jsonify({
-            "message": sync_result["message"],
-            "saved_count": sync_result["saved_count"],
-            "feeds_checked": sync_result["feeds_checked"],
-            "entries_found": sync_result.get("entries_found", 0),
-            "parse_failed_count": sync_result.get("parse_failed_count", 0),
-            "enriched_count": sync_result.get("enriched_count", 0),
-            "enrich_failed_count": sync_result.get("enrich_failed_count", 0),
-        }), 200
-    except Exception:
-        logger.exception("Failed to refresh articles")
-        return jsonify({"error": "Failed to refresh articles"}), 500
+    started, job_state = start_ingest_job_for_user(session["user_id"])
+    status_code = 202 if started else 409
+    return jsonify(job_state), status_code
+
+
+@article_bp.route("/ingest/status", methods=["GET"])
+def ingest_articles_status():
+    if "user_id" not in session:
+        return jsonify({"error": "Authorization required"}), 401
+    return jsonify(get_ingest_job_state()), 200
 
 @article_bp.route("/fetch/", methods=["GET"])
 def get_articles():
@@ -218,7 +323,7 @@ def parse_article_route():
             "url": existing.get("url", url),
             "title": existing.get("title", ""),
             "author": existing.get("author", ""),
-            "date": existing.get("published", ""),
+            "date": existing.get("date", existing.get("published", "")),
             "source": existing.get("source", ""),
             "published": existing.get("published"),
             "thumbnail": existing.get("thumbnail"),
@@ -241,7 +346,6 @@ def parse_article_route():
         content_text = result.get("content_text", "")
         content_html = result.get("content_html", "")
         article = dict(result)
-        article.pop("date", None)
         article.pop("content_text", None)
         article.pop("content_html", None)
         metadata = dict(article.get("metadata") or {})
