@@ -1,7 +1,9 @@
+import json
 import os
 import threading
+import time
 from datetime import datetime, timezone
-from flask import Blueprint, request, jsonify, session
+from flask import Blueprint, request, jsonify, session, Response
 from format import make_article_id
 from logging_utils import get_logger
 from services.article_service import get_article_by_id, get_articles_from_db, save_article
@@ -22,6 +24,9 @@ _ingest_job_state = {
     "result": None,
     "error": None,
     "user_id": None,
+    "progress_current": 0,
+    "progress_total": 0,
+    "progress_message": "",
 }
 
 
@@ -222,21 +227,31 @@ def build_persistable_article(entry):
 def sync_articles_from_feeds(enrich=True):
     """Fetch saved RSS feeds directly and save articles to the database."""
     feeds = get_all_feed_sources()
-    
+
     if not feeds:
+        _set_ingest_job_state(progress_current=0, progress_total=0, progress_message="No feeds found")
         return {
             "message": "No feeds found",
             "saved_count": 0,
             "feeds_checked": 0
         }
-    
+
     rss_feeds = [feed for feed in feeds if feed.get("type", "rss") == "rss"]
+    total_feeds = len(rss_feeds)
+    _set_ingest_job_state(progress_current=0, progress_total=total_feeds, progress_message=f"Fetching articles from {total_feeds} feeds...")
+
     entries = fetch_articles_from_feeds(rss_feeds, limit_per_feed=50)
     entries.sort(key=lambda article: article.get("published") or 0, reverse=True)
-    
+
+    total_entries = len(entries)
     saved_count = 0
     parse_failed_count = 0
-    for entry in entries:
+    for i, entry in enumerate(entries):
+        _set_ingest_job_state(
+            progress_current=i + 1,
+            progress_total=total_entries,
+            progress_message=f"Saving article {i + 1} of {total_entries}...",
+        )
         try:
             article = build_persistable_article(entry)
             if not article:
@@ -276,6 +291,26 @@ def ingest_articles_status():
     if "user_id" not in session:
         return jsonify({"error": "Authorization required"}), 401
     return jsonify(get_ingest_job_state()), 200
+
+
+@article_bp.route("/ingest/progress")
+def ingest_progress():
+    if "user_id" not in session:
+        return jsonify({"error": "Authorization required"}), 401
+
+    def generate():
+        last_state = None
+        while True:
+            state = get_ingest_job_state()
+            if state != last_state:
+                last_state = state
+                yield f"data: {json.dumps(state)}\n\n"
+            if state["status"] in ("completed", "failed", "idle"):
+                break
+            time.sleep(0.5)
+
+    return Response(generate(), mimetype="text/event-stream")
+
 
 @article_bp.route("/fetch/", methods=["GET"])
 def get_articles():
