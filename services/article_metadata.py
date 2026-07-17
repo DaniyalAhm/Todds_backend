@@ -9,6 +9,7 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 from format import make_article_id, make_preview, split_into_paragraphs
+from logging_utils import get_logger
 from services.schema_classifier import top_label_score
 
 
@@ -241,6 +242,9 @@ def extract_page_metadata(url: str, html_content: str, extracted: Optional[Dict]
     article_node = _article_node(nodes)
     heuristic_score = _heuristic_score(article_node) if article_node else 0
     used_zero_shot = article_node and heuristic_score < 20
+    if used_zero_shot:
+        logger = get_logger(__name__)
+        logger.info("Falling back to zero-shot classification for %s (heuristic score %d < 20)", url, heuristic_score)
     article_node_zero_shot_score = top_label_score(article_node, SCHEMA_NODE_LABELS, "article") if used_zero_shot else 0.0
 
     canonical = soup.find("link", attrs={"rel": "canonical"})
