@@ -3,6 +3,7 @@ from typing import Dict, List, Optional
 from xml.etree import ElementTree
 
 from services.rss_fetcher import FeedFetchResult, discover_feed_url, feed_headers, fetch_feed_content, get_with_feed_headers, rss_debug
+from config import settings
 from services.miniflux_service import fetch_articles_for_feed, miniflux_enabled
 from services.rss_parser import (
     article_from_parts,
@@ -79,7 +80,7 @@ def fetch_articles_from_feeds(feeds: List[Dict], limit_per_feed: int = 50) -> Li
         return []
 
     articles = []
-    max_workers = min(8, max(1, len(feeds)))
+    max_workers = min(settings.feed_fetch_concurrency, max(1, len(feeds)))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = [executor.submit(_parse_single_feed, feed, limit_per_feed) for feed in feeds if feed.get("url")]
         for future in as_completed(futures):
