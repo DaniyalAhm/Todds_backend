@@ -33,6 +33,7 @@ class BackendConfig:
     ingest_enrich_limit: int = int(os.getenv("INGEST_ENRICH_LIMIT", "10"))
     scrape_timeout_seconds: int = int(os.getenv("SCRAPE_TIMEOUT_SECONDS", "30"))
     feed_fetch_concurrency: int = int(os.getenv("FEED_FETCH_CONCURRENCY", "16"))
+    crawlee_max_concurrency: int = int(os.getenv("CRAWLEE_MAX_CONCURRENCY", "4"))
     rsshub_url: str = os.getenv("RSSHUB_URL", "http://localhost:1200")
     browserless_url: str = os.getenv("BROWSERLESS_URL", "http://browserless:3000")
     miniflux_url: str = os.getenv("MINIFLUX_URL", "http://miniflux:8080").rstrip("/")

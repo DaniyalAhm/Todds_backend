@@ -56,10 +56,13 @@ async def _fetch_with_crawlee_async(url: str, scrape_timeout: float = 30.0) -> D
     storage_dir = tempfile.mkdtemp(prefix="crawlee-", dir="/tmp")
     os.environ.setdefault("CRAWLEE_STORAGE_DIR", storage_dir)
 
+    max_concurrency = int(os.environ.get("CRAWLEE_MAX_CONCURRENCY", "4"))
+
     crawler = PlaywrightCrawler(
         headless=True,
         browser_type="chromium",
         max_requests_per_crawl=1,
+        max_concurrency=max_concurrency,
         request_handler_timeout=timedelta(seconds=scrape_timeout),
         browser_launch_options={
             "args": ["--no-sandbox", "--disable-setuid-sandbox"],
