@@ -9,7 +9,7 @@ from services.http_client import HTTP_SESSION
 BROWSERLESS_URL = os.getenv("BROWSERLESS_URL", "http://browserless:3000")
 
 
-def fetch_full_article(url):
+def fetch_full_article(url, timeout=30):
     if not url:
         return {
             "text": "",
@@ -29,9 +29,9 @@ def fetch_full_article(url):
                 json={
                     "url": url,
                     "waitUntil": "networkidle0",
-                    "gotoOptions": {"timeout": 30000},
+                    "gotoOptions": {"timeout": timeout * 1000},
                 },
-                timeout=30,
+                timeout=timeout,
             )
             if response.status_code == 200 and response.text:
                 downloaded = response.text
@@ -43,7 +43,7 @@ def fetch_full_article(url):
 
     if not downloaded:
         try:
-            response = HTTP_SESSION.get(url, headers=BROWSER_HEADERS, timeout=30)
+            response = HTTP_SESSION.get(url, headers=BROWSER_HEADERS, timeout=timeout)
             response.raise_for_status()
             downloaded = response.text
             status_code = response.status_code

@@ -2,10 +2,43 @@ import asyncio
 import os
 import tempfile
 from datetime import timedelta
-from typing import Dict
+from typing import Dict, Optional
 
 
-async def _fetch_with_crawlee_async(url: str) -> Dict:
+LOADING_SELECTORS = [
+    "[aria-busy='true']",
+    ".loading",
+    "#loading",
+    ".loader",
+    "#loader",
+    "[class*='spinner']",
+    "[id*='spinner']",
+    "[class*='skeleton']",
+    "[id*='skeleton']",
+    "[role='progressbar']",
+]
+
+
+async def _wait_for_content_ready(page, timeout_seconds: float) -> None:
+    """Wait for common loading indicators to disappear before scraping content."""
+    if timeout_seconds <= 0:
+        return
+
+    try:
+        await page.wait_for_load_state("networkidle", timeout=timeout_seconds * 1000)
+    except Exception:
+        pass
+
+    combined = ", ".join(LOADING_SELECTORS)
+    try:
+        loader = page.locator(combined).first
+        if await loader.count() > 0:
+            await loader.wait_for(state="hidden", timeout=max(1, timeout_seconds) * 1000)
+    except Exception:
+        pass
+
+
+async def _fetch_with_crawlee_async(url: str, scrape_timeout: float = 30.0) -> Dict:
     from crawlee.crawlers import PlaywrightCrawler, PlaywrightCrawlingContext
 
     result = {
@@ -27,7 +60,7 @@ async def _fetch_with_crawlee_async(url: str) -> Dict:
         headless=True,
         browser_type="chromium",
         max_requests_per_crawl=1,
-        request_handler_timeout=timedelta(seconds=60),
+        request_handler_timeout=timedelta(seconds=scrape_timeout),
         browser_launch_options={
             "args": ["--no-sandbox", "--disable-setuid-sandbox"],
         },
@@ -36,10 +69,13 @@ async def _fetch_with_crawlee_async(url: str) -> Dict:
     @crawler.router.default_handler
     async def request_handler(context: PlaywrightCrawlingContext) -> None:
         result["handler_ran"] = True
-        response = await context.page.goto(url, wait_until="domcontentloaded")
+        response = await context.page.goto(url, wait_until="domcontentloaded", timeout=scrape_timeout * 1000)
         if response is not None:
             result["status_code"] = response.status
         await context.page.wait_for_load_state("domcontentloaded")
+
+        await _wait_for_content_ready(context.page, scrape_timeout)
+
         result["title"] = await context.page.title()
         result["final_url"] = context.page.url
         result["html"] = await context.page.content()
@@ -85,5 +121,5 @@ async def _fetch_with_crawlee_async(url: str) -> Dict:
     return result
 
 
-def fetch_with_crawlee(url: str) -> Dict:
-    return asyncio.run(_fetch_with_crawlee_async(url))
+def fetch_with_crawlee(url: str, scrape_timeout: Optional[float] = None) -> Dict:
+    return asyncio.run(_fetch_with_crawlee_async(url, scrape_timeout or 30.0))

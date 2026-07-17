@@ -152,7 +152,7 @@ def _node_type(node: Dict) -> List[str]:
     return [compact_string(item).lower() for item in value]
 
 
-def _article_score(node: Dict) -> int:
+def _heuristic_score(node: Dict) -> int:
     node_types = _node_type(node)
     score = 0
     if ARTICLE_TYPES.intersection(node_types):
@@ -165,11 +165,17 @@ def _article_score(node: Dict) -> int:
         score += 3
     if any(node.get(field) for field in DESCRIPTION_FIELDS):
         score += 2
-    zero_shot_score = top_label_score(node, SCHEMA_NODE_LABELS, "article")
-    if zero_shot_score >= 0.7:
-        score += 12
-    elif zero_shot_score >= 0.45:
-        score += 6
+    return score
+
+
+def _article_score(node: Dict) -> int:
+    score = _heuristic_score(node)
+    if score < 20:
+        zero_shot_score = top_label_score(node, SCHEMA_NODE_LABELS, "article")
+        if zero_shot_score >= 0.7:
+            score += 12
+        elif zero_shot_score >= 0.45:
+            score += 6
     return score
 
 
@@ -233,7 +239,9 @@ def extract_page_metadata(url: str, html_content: str, extracted: Optional[Dict]
     extracted = extracted or {}
     nodes = _json_nodes(soup)
     article_node = _article_node(nodes)
-    article_node_zero_shot_score = top_label_score(article_node, SCHEMA_NODE_LABELS, "article") if article_node else 0.0
+    heuristic_score = _heuristic_score(article_node) if article_node else 0
+    used_zero_shot = article_node and heuristic_score < 20
+    article_node_zero_shot_score = top_label_score(article_node, SCHEMA_NODE_LABELS, "article") if used_zero_shot else 0.0
 
     canonical = soup.find("link", attrs={"rel": "canonical"})
     canonical_url = absolute_url(canonical.get("href"), url) if canonical and canonical.get("href") else ""
@@ -341,7 +349,7 @@ def extract_page_metadata(url: str, html_content: str, extracted: Optional[Dict]
         "image": image,
         "categories": categories,
         "section": section,
-        "schema_selection_strategy": "heuristic_primary",
+        "schema_selection_strategy": "zero_shot_fallback" if used_zero_shot else "heuristic_only",
         "schema_selection_score": article_node_zero_shot_score,
     }
 

@@ -156,7 +156,7 @@ def _extract_photos(html: str, base_url: str = "") -> tuple:
     return photos, thumbnail
 
 
-def _download(url: str) -> Tuple[Optional[str], Dict]:
+def _download(url: str, timeout: float = 30.0) -> Tuple[Optional[str], Dict]:
     diagnostics = {
         "direct_attempted": True,
         "direct_status": None,
@@ -168,7 +168,7 @@ def _download(url: str) -> Tuple[Optional[str], Dict]:
     }
 
     try:
-        response = HTTP_SESSION.get(url, headers=DOWNLOAD_HEADERS, timeout=30)
+        response = HTTP_SESSION.get(url, headers=DOWNLOAD_HEADERS, timeout=timeout)
         diagnostics["direct_status"] = response.status_code
         response.raise_for_status()
         return response.text, diagnostics
@@ -185,7 +185,7 @@ def _download(url: str) -> Tuple[Optional[str], Dict]:
         diagnostics["direct_error"] = str(e)
     if USE_CRAWLEE_FALLBACK:
         try:
-            crawlee_result = fetch_with_crawlee(url)
+            crawlee_result = fetch_with_crawlee(url, scrape_timeout=timeout)
             if crawlee_result.get("html"):
                 diagnostics["crawlee_status"] = 200
                 diagnostics["crawlee_metadata"] = crawlee_result.get("metadata") or {}
@@ -198,14 +198,14 @@ def _download(url: str) -> Tuple[Optional[str], Dict]:
     return None, diagnostics
 
 
-def parse_article(url: str) -> Dict:
+def parse_article(url: str, timeout: float = 30.0) -> Dict:
     if not url:
         return {
             "content_status": "failed",
             "error": "Article URL is required",
         }
 
-    downloaded, diagnostics = _download(url)
+    downloaded, diagnostics = _download(url, timeout=timeout)
 
     if not downloaded:
         return {
